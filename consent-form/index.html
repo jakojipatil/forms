@@ -34,19 +34,23 @@
   <script>
     // Configuration options for the consent widget
     window.consentWidgetConfig = {
-      consentFormId: "2d83ebc6-b11b-4ccd-a2ca-1bb0b3a0b00d",
-      apiDomain: "https://a3pvbc.sqdataprivacy.com",
-      apiUrl: "https://a3pvbc.sqdataprivacy.com/cpm-api/open-api/v1/consent/v1/getConsentFormById",
-      submitApiUrl: "https://a3pvbc.sqdataprivacy.com/cpm-api/open-api/v1/consent/v1/createOrUpdateConsent",
-      tenantToken: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiI0MGVkNmVmNi01NTkyLTRhOTktYWI1My04MGM0Nzc4ZWM2YTAiLCJwcm9kdWN0IjoiQ29uc2VudCBNYW5hZ21lbnQiLCJzY29wZSI6ImFjY2VzcyIsImlhdCI6MTc5MzUyNzI2MSwiZXhwIjoxNzkzNTMwODYxfQ.9qh2lWv6Gwc-ZR1JBAl9nnxJpDFBABXmfhrVW-bUcv8",
-      signatureServiceUrl: "https://a3pvbc.sqdataprivacy.com/cpm-sign",
+      consentFormId: "24bdff98-dffd-459c-8661-26f30f2399fe",
+      apiDomain: "https://perf.pre-dataprivacy.com",
+      apiUrl: "https://perf.pre-dataprivacy.com/cpm-api/open-api/v1/consent/v1/getConsentFormById",
+      submitApiUrl: "https://perf.pre-dataprivacy.com/cpm-api/open-api/v1/consent/v1/createOrUpdateConsent",
+      tenantToken: "Bearer bearer",
+      signatureServiceUrl: "https://perf.pre-dataprivacy.com/cpm-sign",
       dataPrincipalId: [
         {
           key: "email",
-          value: "soho01@yopmail.com"
+          value: "email"
         }
       ],
-      customAttributes: {},
+      customAttributes: {
+        "Test": "",
+        "vapt": "",
+        "ndnd": ""
+      },
       showButtons: true,
       showLanguageDropdown: true,
       enableCheckboxes: true,
@@ -56,18 +60,46 @@
       customHeaders: {
         "test-header-1": "test-1",
         "test-header-2": "test-2"
+      },
+      // OTP verification, used when the consent form has OTP enabled.
+      // Set the end user's mobile (required, 10 digits) and email (optional) before the user taps Generate OTP.
+      // Do not pass them in the page URL.
+      // The user taps Generate OTP, enters the OTP and taps Verify and Submit: one tap verifies the OTP and saves
+      // the consent. An OTP form has no separate Submit / Cancel button.
+      mobile: "",
+      email: "",
+      sendOtpApiUrl: "https://perf.pre-dataprivacy.com/cpm-api/open-api/v1/consent/v1/sendOtp",
+      verifyOtpApiUrl: "https://perf.pre-dataprivacy.com/cpm-api/open-api/v1/consent/v1/verifyOtp",
+      // Called once after the consent is saved; response.consentCapturedAt has the consent date and timestamp.
+      onConsentSubmitted: function (response) {
+        // e.g. store response.consentCapturedAt or enable a button on this page
+      },
+      // With showButtons: false, called when the form can (true) or cannot (false) be submitted:
+      // set the disabled state of this page's Submit button to !isReady.
+      // For an OTP form it is ready once the OTP is entered; consentWidget.submit() then verifies it and saves.
+      onSubmitReady: function (isReady) {
+        // e.g. document.getElementById("parentSubmitBtn").disabled = !isReady;
       }
     };
 
-  // Function for Android WebView integration to dynamically set tenant token and data principal ID
+  // Function for Android WebView integration to dynamically set tenant token, data principal ID,
+  // and the end user's mobile and email for OTP verification.
   // Called from Android native code before loading the consent widget
-  window.updateConsentConfig = function(token, dataPrincipalId) {
+  window.updateConsentConfig = function(token, dataPrincipalId, mobile, email) {
       if (token) {
         window.consentWidgetConfig.tenantToken = token;
       }
 
       if (dataPrincipalId) {
         window.consentWidgetConfig.dataPrincipalId = dataPrincipalId;
+      }
+
+      if (mobile !== undefined) {
+        window.consentWidgetConfig.mobile = mobile;
+      }
+
+      if (email !== undefined) {
+        window.consentWidgetConfig.email = email;
       }
 
       // Dynamically load script.js only once to prevent multiple script injections
@@ -77,7 +109,7 @@
         // SRI (Subresource Integrity) ensures script hasn't been tampered with
         // crossOrigin required for SRI validation
         script.crossOrigin = 'anonymous';
-        script.integrity = "sha384-+D19eOxe7ix4v061w3No5XYWlKH1wPy9/Bloc//dVxhdXSc+sQPeFGlMjdVQzQ9c";
+        script.integrity = "sha384-RBkxaXygeP+MUVAdnwcMr4vfjEX9j4ejGg/DlM66KbkIRj9TSdtCkYvfXdjXv8GI";
         script.onload = function() {
           window.scriptLoaded = true;
         };
@@ -97,6 +129,11 @@
   - Set `showButtons: false` in the widget configuration.
   - Submit button calls `consentWidget.submit()`.
   - Clear button calls `consentWidget.reset()`.
+  - Keep the parent Submit button disabled on load and enable it from `onSubmitReady`.
+  - For a form with OTP enabled, the user generates and enters the OTP in the widget; the form becomes ready
+    once the OTP is entered, and `consentWidget.submit()` verifies the OTP and saves the consent in one step.
+    If the OTP was verified but the save failed, calling `consentWidget.submit()` again retries only the save.
+  - `consentWidget.submit()` always resolves to an object; check `result.success`.
 -->
 
 <!--Example-->
@@ -129,6 +166,6 @@
 </script>
 -->
 <!--comment below line in case of Android integration -->
-<script src="./script.js" integrity="sha384-+D19eOxe7ix4v061w3No5XYWlKH1wPy9/Bloc//dVxhdXSc+sQPeFGlMjdVQzQ9c" crossorigin="anonymous"></script>
+<script src="./script.js" integrity="sha384-RBkxaXygeP+MUVAdnwcMr4vfjEX9j4ejGg/DlM66KbkIRj9TSdtCkYvfXdjXv8GI" crossorigin="anonymous"></script>
 </body>
 </html>

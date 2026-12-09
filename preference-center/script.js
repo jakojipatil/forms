@@ -53,6 +53,43 @@ let currentActiveView = "CURRENT";
 const AES_KEY_B64 = "el+1+epeGlCquCYLsk3zyQTsq3KUKQKL9QcV0B9KIS8=";
 let globalSSS = null;
 let isSSSValid = false;
+let currentBranding = {};
+let currentLang = "english";
+// Marks the unfilled mandatory statements of the rendered preference; set by renderConsent
+let validateMandatoryFields = () => true;
+
+// Used by the shared OTP code to decide whether Submit can be enabled
+function isSelectionSigned() {
+  return isSSSValid;
+}
+
+// Signing runs after every selection change; wait briefly for the latest one
+async function waitForSelectionSigned(timeoutMs = 5000) {
+  const until = Date.now() + timeoutMs;
+  while (!isSSSValid && Date.now() < until) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+
+// Used by the submit and by the shared Verify and Submit: checks the mandatory fields (before any OTP is used),
+// waits for the selection signing and builds the submit payload. Resolves to { ok, message }.
+async function prepareConsentSubmit() {
+  if (!validateMandatoryFields()) {
+    showToast(OTP_TEXT.mandatory, "error");
+    return { ok: false, message: OTP_TEXT.mandatory };
+  }
+  await waitForSelectionSigned();
+  if (!isSSSValid) {
+    return { ok: false, message: OTP_TEXT.notSigned };
+  }
+  createConsentRequestList = buildFinalConsentRequest(currentLang).createConsentRequestDtoWrapper;
+  return { ok: true };
+}
+
+// New form JWT and re-render
+async function reloadConsentForm() {
+  await fetchConsentData();
+}
 
 
 const urlParams = new URLSearchParams(window.location.search);
@@ -167,6 +204,17 @@ function canonicalizePayload(obj) {
     }).join(",") + "}";
   }
   return JSON.stringify(obj);
+}
+
+// BSS/SSS are computed over this shape (no customAttributes); the submit body adds customAttributes.
+function buildSigningPayload(requestList, selectedLang) {
+  return {
+    createConsentRequestDtoWrapper: (requestList || []).map(function(item) {
+      return { permissionId: item.permissionId, optedForIndexes: item.optedForIndexes };
+    }),
+    consentReceivedType: receivedType,
+    consentLanguage: (requestList && requestList[0] && requestList[0].consentLanguage) || selectedLang
+  };
 }
 
 // Signs using ECDSA-P256; returns base64url IEEE P1363 signature.
@@ -329,13 +377,18 @@ return {
 
 // Called on every radio/checkbox/dropdown change.
 async function onSelectionChange(selectedLang) {
+  // Not ready until the new selection is signed again
+  isSSSValid = false;
+  updateSubmitReady();
 
   const request = buildFinalConsentRequest(selectedLang);
 
   // Always track the latest snapshot so stale in-flight responses fail verification.
   currentSnapshot = request;
   var bssPublicKey = await getPublicKeyB64();
-  var bss = await signPayload(currentSnapshot.createConsentRequestDtoWrapper);
+  var signingPayload = buildSigningPayload(currentSnapshot.createConsentRequestDtoWrapper, selectedLang);
+  var bss = await signPayload(signingPayload);
+
   if (!bss || !bssPublicKey) {
    return; }
 
@@ -344,7 +397,7 @@ async function onSelectionChange(selectedLang) {
     var res = await fetch(signatureServiceUrl + "/v1/sign", {
       method: "POST",
       headers: headers,
-      body: JSON.stringify({ payload: currentSnapshot.createConsentRequestDtoWrapper, bss: bss, bss_pkey: bssPublicKey })
+      body: JSON.stringify({ payload: signingPayload, bss: bss, bss_pkey: bssPublicKey })
     });
     if (!res.ok) {
       var signErr = null;
@@ -363,17 +416,11 @@ async function onSelectionChange(selectedLang) {
 	
     // Verify against currentSnapshot (latest) — if user changed selection while
     // this request was in-flight, currentSnapshot !== snapshot and verification fails.
-    var valid = await verifySSS(currentSnapshot.createConsentRequestDtoWrapper, sss, signData.sss_pkey);
+    var valid = await verifySSS(signingPayload, sss, signData.sss_pkey);
 
-    const submitBtn = document.getElementById("submitBtn");
-    if (valid) {
-      //storedSigning = { bss: bss, bssPublicKey: bssPublicKey, sss: sss };
-      isSSSValid = true;
-      if (submitBtn) submitBtn.disabled = false;
-    } else {
-      isSSSValid = false;
-      if (submitBtn) submitBtn.disabled = true;
-    }
+    //storedSigning = { bss: bss, bssPublicKey: bssPublicKey, sss: sss };
+    isSSSValid = !!valid;
+    updateSubmitReady();
   } catch (e) {
     console.error("[SDP-SIGN] Signature service call failed:", e);
     showToast("v1/sign service unavailable", "error");
@@ -460,6 +507,8 @@ function attachHistoryScroll() {
   if (!scrollContainer || scrollContainer.dataset.scrollBound) return;
 
   scrollContainer.addEventListener("scroll", () => {
+	  // The container also holds the current preference; only page history while it is shown
+    if (currentActiveView !== "HISTORY") return;
     if (
       scrollContainer.scrollTop + scrollContainer.clientHeight >=
       scrollContainer.scrollHeight - SCROLL_THRESHOLD
@@ -646,6 +695,14 @@ if (data.currentPreference) {
 }
 
 window.preferenceData = data;
+
+// OTP is required when any consent form in this preference center has it enabled (set by the backend in the JWT)
+const otpSource = decoded?.data?.response || {};
+otp.enabled = otpSource.otpEnabled === true;
+otp.resendSeconds = Number(otpSource.resendTimerSeconds) > 0
+  ? Number(otpSource.resendTimerSeconds)
+  : DEFAULT_RESEND_SECONDS;
+
  if (data.golabalFontFamily) {
   const fontFamily = data.golabalFontFamily;
   if (!document.getElementById("consent-global-font")) {
@@ -677,6 +734,7 @@ renderConsent(data, selectedLanguage);
     Array.from(container.children).forEach((child) => {
       child.style.display = "";
     });
+    showOtpSection(currentActiveView !== "HISTORY");
 
 } catch (e) {
   console.error("[CONSENT-WIDGET] fetchConsentData failed:", e);
@@ -787,19 +845,31 @@ function getFormValues(selectedLang) {
   sendConsent();
 }
   
+// Always resolves to an object with success (consentWidget.submit() does not throw).
+// OTP form: always resolves to an object with success (consentWidget.submit() does not throw).
+// Without OTP it behaves as before: the response on success, nothing otherwise.
 async function sendConsent() {
+  // Read before the form may reload (a reload sets otp.enabled again)
+  const otpSubmit = otp.enabled;
   setFormDisabled(true);
+  submitting = true;
+  updateSubmitReady();
+  // Declared outside try so the Android bridge in finally can read it
+  let data = {};
   try {
     createConsentRequestList.sort((a, b) =>
   String(a.permissionId).localeCompare(String(b.permissionId))
 );
-    const body = { createConsentRequestDtoWrapper: createConsentRequestList };
+    const signingPayload = buildSigningPayload(createConsentRequestList, selectedLanguage);
+    const body = {
+      createConsentRequestDtoWrapper: { ...signingPayload, customAttributes }
+    };
     if (storedSigning.bss) {
-      body.bss = await signPayload(createConsentRequestList);
+      body.bss = await signPayload(signingPayload);
       body.sss = globalSSS;
       body.jwt=consentJwt;
     } else {
-      const browserSignature = await signPayload(createConsentRequestList);
+      const browserSignature = await signPayload(signingPayload);
       if (browserSignature) body.bss = browserSignature;
       body.sss = globalSSS;
       body.jwt=consentJwt;
@@ -827,7 +897,7 @@ async function sendConsent() {
         body: JSON.stringify(requestBody)
     });
 
-    const data = await res.json();
+    data = await res.json();
     try {
       sessionStorage.setItem("consentResponse", JSON.stringify(data));
     } catch (e) {
@@ -835,30 +905,44 @@ async function sendConsent() {
     }
     if (data.response && data.statusCode === 200) {
      showToast("Consent saved successfully!", "success");
+     notifyConsentSubmitted(data);
      await new Promise(resolve => setTimeout(resolve, 3000));
+     resetOtp();
      await fetchConsentData();
      setFormDisabled(false);
-     return data;
+     return otpSubmit ? { ...data, success: true } : data;
     } else {
-      showToast(data.statusMessage || "Something went wrong.", "error");
+      const message = submitErrorMessage(data);
+      showToast(message, "error");
       await new Promise(resolve => setTimeout(resolve, 3000));
-      await fetchConsentData();
+      // Start again with a new form JWT; for an OTP form the submit used up the form session, so a new OTP is needed
+      const otpWasVerified = otp.enabled && otp.stage === "verified";
+      resetOtp();
+      await reloadConsentForm();
+      if (otpWasVerified) setOtpMessage(otpSubmitFailedMessage(data), "error");
       setFormDisabled(false);
+      if (otpSubmit) return { ...data, success: false, message };
       }
   } catch (err) {
     console.error(err);
-    showToast("Failed to submit. Please check your network connection.", "error");
+    const message = "Failed to submit. Please check your network connection.";
+    showToast(message, "error");
     setFormDisabled(false);
+    data = { success: false, message };
+    if (otpSubmit) return { success: false, message };
   } finally {
+    submitting = false;
+    updateSubmitReady();
+    
     // Send response to Android WebView if available
-    if (typeof window.AndroidBridge !== 'undefined' && 
-        typeof window.AndroidBridge.onApiResponse === 'function') {
+    if (typeof window.PreferenceFormBridge !== 'undefined' &&
+        typeof window.PreferenceFormBridge.onApiResponse === 'function') {
       try {
-        window.AndroidBridge.onApiResponse(JSON.stringify(data));
+        window.PreferenceFormBridge.onApiResponse(JSON.stringify(data));
       } catch (error) {
         console.error('Failed to send response to Android:', error);
       }
-    }
+    } 
   }
 }
 
@@ -900,6 +984,8 @@ function renderConsent(data, selectedLang) {
 
   const branding = data.currentPreference?.branding || {};
   const permissions = data.currentPreference?.permissions || [];
+  currentBranding = branding;
+  applyOtpLabels((selectedLang || "").toLowerCase());
 
   const logoArea = document.getElementById("logo-area");
   logoArea.innerHTML = "";
@@ -1356,13 +1442,16 @@ function renderConsent(data, selectedLang) {
     branding.secondaryButtonLabel ||
     "Cancel";
 
+  currentLang = selectedLanguage;
+
+  // OTP form: the primary button is Verify & Submit (one tap verifies the OTP and saves); Cancel stays as is
   if (showButtons) {
     cancelBtn.style.display = "block";
     cancelBtn.innerText = cancelLabel;
 
     submitBtn.style.display = "block";
-    submitBtn.innerText = submitLabel;
-    submitBtn.disabled = !isSSSValid;
+    submitBtn.innerText = otp.enabled ? otpLabels.verifySubmit : submitLabel;
+    submitBtn.disabled = true; // enabled by updateSubmitReady once signed
 
       submitBtn.style.backgroundColor =
         branding.primaryButtonbgColor;
@@ -1419,13 +1508,36 @@ function renderConsent(data, selectedLang) {
     submitBtn.style.display = "none";
   }
 
-  
+  ensureOtpSection();
+  updateSubmitReady();
 
 clickEvent = async (e) => {
     if (e) {
         e.preventDefault();
     }
 
+    // OTP form: consentWidget.submit() runs the same verify-then-save as Verify and Submit
+    if (otp.enabled) {
+        // The hidden Submit button's disabled state does not stop a programmatic consentWidget.submit()
+        if (submitting) {
+            return { success: false, message: OTP_TEXT.submitInProgress };
+        }
+        return await verifyAndSubmit();
+    }
+
+    // A preference center without OTP is submitted as before
+    if (!validateMandatoryFields()) {
+      showToast("Please fill all mandatory fields", "error");
+      return;
+    }
+
+    const payload = buildFinalConsentRequest(selectedLanguage);
+    createConsentRequestList = payload.createConsentRequestDtoWrapper;
+
+    return await sendConsent();
+};
+
+validateMandatoryFields = () => {
     errorDiv.innerHTML = "";
     root.querySelectorAll(".statement-error").forEach((el) => {
       el.textContent = "";
@@ -1479,15 +1591,7 @@ clickEvent = async (e) => {
         }
     });
 
-    if (!isValid) {
-      showToast("Please fill all mandatory fields", "error");
-      return;
-    }
-
-    const payload = buildFinalConsentRequest(selectedLanguage);
-    createConsentRequestList = payload.createConsentRequestDtoWrapper;
-
-    return await sendConsent();
+    return isValid;
 };
 
 submitBtn.onclick = clickEvent;
@@ -1500,6 +1604,7 @@ cancelBtn.onclick = async () => {
     // Clear previous signature state
     globalSSS = null;
     isSSSValid = false;
+    resetOtp();
 
     const submitBtn = document.getElementById("submitBtn");
     if (submitBtn) {
@@ -1604,12 +1709,19 @@ function handlePreferenceView(view) {
   }
 }
 
+// The OTP section belongs to the current preference; the history view hides it with the footer
+function showOtpSection(show) {
+  const section = document.getElementById("otp-section");
+  if (section) section.style.display = show ? "" : "none";
+}
+
 function toggleFooterButtons(show) {
   const cancelBtn = document.getElementById("cancelBtn");
   const submitBtn = document.getElementById("submitBtn");
   const footer = document.getElementById("button-group");
   const footerBorder = document.getElementById("full-width-footer-border");
-  
+  showOtpSection(show);
+
   if (!show) {
     cancelBtn.style.display = "none";
     submitBtn.style.display = "none";
@@ -1624,7 +1736,7 @@ function toggleFooterButtons(show) {
   
 }
 
-function renderHistory(historyDto, selectedLang = "en") {
+function renderHistory(historyDto, selectedLang = "English") {
   const historyRoot = document.getElementById("historyTab");
   historyRoot.innerHTML = "";
   historyRoot.classList.add("history-scroll");
@@ -1755,6 +1867,614 @@ async function downloadPreferenceHistory() {
   }
 }
 
+let submitting = false;
+let lastSubmitReady = null;
+
+// ── OTP verification state (forms with otpEnabled) ──
+const OTP_LENGTH = 6;
+const DEFAULT_RESEND_SECONDS = 30;
+const otp = {
+  enabled: false,
+  resendSeconds: DEFAULT_RESEND_SECONDS,
+  stage: "idle",        // idle: Generate OTP | sent: enter OTP | verified: OTP verified, consent not saved yet
+  mobile: "",           // contact the OTP was sent to; verify must use the same values
+  email: "",
+  blockedUntil: 0,      // Generate / Resend disabled until then (resend cooldown or lockout)
+  clearMessageOnUnblock: false,
+  busy: false,
+  message: "",
+  messageType: ""
+};
+let otpTicker = null;
+
+// ── OTP verification ──
+// Generate OTP -> Verify and Submit (one tap verifies the OTP and saves the consent).
+const OTP_DEFAULT_LABELS = {"title":"OTP Based Consent Verification","generate":"Generate OTP","info":"We'll send an OTP to your mobile number for verification.","enterOtp":"Enter 6 Digit OTP","verifySubmit":"Verify & Submit","resend":"Resend OTP","sentTo":"Enter 6 digit OTP sent to your mobile number ending with","verifiedTitle":"Verification Completed","verified":"Your identity has been verified successfully."};
+let otpLabels = Object.assign({}, OTP_DEFAULT_LABELS);
+
+// Widget messages; responseMessage from the OTP service is shown as received
+const OTP_TEXT = {
+  invalidMobile: "Please provide a valid 10-digit mobile number.",
+  invalidEmail: "Please provide a valid email address.",
+  sendFailed: "Could not send the OTP. Please try again.",
+  verifyFailed: "Unable to verify OTP. Please try again.",
+  otpExpired: "Your OTP has expired. Please generate a new OTP.",
+  generic: "Something went wrong. Please try again.",
+  serviceUnavailable: "The OTP service is unavailable. Please try again later.",
+  sessionExpired: "Your session has expired, please try submitting the consent again.",
+  contactChanged: "The mobile number or email has changed. Please generate a new OTP.",
+  generateFirst: "Please generate an OTP first.",
+  enterOtp: "Please enter the 6-digit OTP.",
+  mandatory: "Please fill all mandatory fields",
+  notSigned: "Your consent selection could not be verified. Please try again.",
+  verificationExpired: "Your OTP verification has expired. Please generate a new OTP.",
+  saveFailedRetry: "Your consent could not be sent. Please check your connection and submit again.",
+  saveFailedNewOtp: "Your consent was not saved. Please generate a new OTP and submit again.",
+  submitInProgress: "The consent is being submitted. Please wait."
+};
+
+// Answers meaning the form session (form JWT and its nonce) has ended: expired, already used, or replaced by the
+// form JWT of a later Generate / Resend OTP
+const FORM_SESSION_ERRORS = ["INVALID_JWT_TOKEN", "JWT_TOKEN_EXPIRED", "NONCE_MISSING", "INVALID_NONCE", "NONCE_ALREADY_USED"];
+
+const OTP_INFO_ICON = '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7v1" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
+const OTP_SUCCESS_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 12.5l2.5 2.5 5.5-5.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+// OTP texts are English in every language for now; per-language OTP texts will come later
+function applyOtpLabels() {
+  otpLabels = Object.assign({}, OTP_DEFAULT_LABELS);
+}
+
+// OTP forms: Verify & Submit can run once the 6 digits are entered, or right away when the OTP is already
+// verified (the save request did not get through and is sent again).
+function isOtpSubmitReady() {
+  if (!otp.enabled) return true;
+  if (otp.busy) return false;
+  if (otp.stage === "verified") return true;
+  return otp.stage === "sent" && readOtpInput().length === OTP_LENGTH;
+}
+
+// Ready to submit: the selection is signed and verified, the OTP part is ready (OTP forms) and no submit is running.
+// Enables the widget's Submit / Verify and Submit and tells the parent page through onSubmitReady, only when the
+// state changes.
+function updateSubmitReady() {
+  const ready = isSelectionSigned() && !submitting && isOtpSubmitReady();
+  const submitBtn = document.getElementById("submitBtn");
+  if (submitBtn && !submitBtn.classList.contains("loading")) submitBtn.disabled = !ready;
+  refreshVerifySubmitButton();
+
+  if (ready === lastSubmitReady) return;
+  lastSubmitReady = ready;
+  const callback = (window.consentWidgetConfig || {}).onSubmitReady;
+  if (typeof callback !== "function") return;
+  try {
+    callback(ready);
+  } catch (e) {
+    console.error("[SDP] onSubmitReady callback failed:", e);
+  }
+}
+
+// .../open-api/v1/consent/v1/sendOtp and verifyOtp, for a consent form and a preference center alike
+// (the form JWT tells the backend which one); defaults to the folder of the submit API.
+function otpApiUrl(name) {
+  const cfg = window.consentWidgetConfig || {};
+  const configured = name === "sendOtp" ? cfg.sendOtpApiUrl : cfg.verifyOtpApiUrl;
+  return configured || String(submitApiUrl).replace(/\/(consent|preference)\/v1\/createOrUpdateConsent$/, "/consent/v1/" + name);
+}
+
+// 10-digit Indian mobile starting with 6-9; spaces, hyphens, +91 and a leading 0 are stripped. "" when invalid.
+function normalizeMobile(value) {
+  let mobile = String(value == null ? "" : value).replace(/[ -]/g, "");
+  if (mobile.indexOf("+91") === 0) mobile = mobile.slice(3);
+  else if (mobile.length === 12 && mobile.indexOf("91") === 0) mobile = mobile.slice(2);
+  if (mobile.length === 11 && mobile.charAt(0) === "0") mobile = mobile.slice(1);
+  return /^[6-9][0-9]{9}$/.test(mobile) ? mobile : "";
+}
+
+// Mobile and email are set by the parent page (touchpoint 1) and read when they are used, not on load.
+function readOtpContact() {
+  const cfg = window.consentWidgetConfig || {};
+  return { mobile: normalizeMobile(cfg.mobile), email: String(cfg.email || "").trim() };
+}
+
+async function postOtp(name, body) {
+  const res = await fetch(otpApiUrl(name), {
+    method: "POST",
+    headers: authHeaders(),
+    credentials: "include",
+    body: JSON.stringify(Object.assign({ jwt: consentJwt }, body))
+  });
+  const payload = await res.json().catch(() => ({}));
+  return { ok: res.ok, payload: payload || {} };
+}
+
+function otpErrorMessage(payload) {
+  if (payload.statusMessage === "INVALID_MOBILE") return OTP_TEXT.invalidMobile;
+  if (payload.statusMessage === "INVALID_EMAIL") return OTP_TEXT.invalidEmail;
+  if (payload.statusMessage === "OTP_SERVICE_UNAVAILABLE" || payload.statusCode === 503) return OTP_TEXT.serviceUnavailable;
+  return OTP_TEXT.generic;
+}
+
+// The form session of the OTP request has ended (expired, used, or replaced by a later Generate / Resend OTP)
+function isOtpSessionExpired(payload) {
+  return !!payload && FORM_SESSION_ERRORS.indexOf(payload.statusMessage) >= 0;
+}
+
+// Message for a failed submit; the backend's OTP_VERIFICATION_REQUIRED, and for an OTP form an ended form session
+// (e.g. JWT_TOKEN_EXPIRED), are shown as the widget's own text. A form without OTP shows the status as before.
+function submitErrorMessage(data) {
+  const status = data && data.statusMessage;
+  if (status === "OTP_VERIFICATION_REQUIRED") return OTP_TEXT.verificationExpired;
+  if (otp.enabled && FORM_SESSION_ERRORS.indexOf(status) >= 0) return OTP_TEXT.sessionExpired;
+  return status || "Something went wrong.";
+}
+
+// OTP section message after a failed submit of an OTP form: the submit used up the form session, so the form is
+// reloaded and a new OTP is needed
+function otpSubmitFailedMessage(data) {
+  const status = data && data.statusMessage;
+  if (status === "OTP_VERIFICATION_REQUIRED") return OTP_TEXT.verificationExpired;
+  if (FORM_SESSION_ERRORS.indexOf(status) >= 0) return OTP_TEXT.sessionExpired;
+  return OTP_TEXT.saveFailedNewOtp;
+}
+
+// New form JWT and back to Generate OTP, with the message on the OTP section
+async function restartOtpSession(message) {
+  resetOtp();
+  try {
+    await reloadConsentForm();
+  } catch (e) {
+    console.error("[SDP-OTP] reloading the form failed:", e);
+  }
+  setOtpMessage(message, "error");
+}
+
+// SUD callback (touchpoint 2), read when used. An error in SUD's code must not break the widget.
+function notifyConsentSubmitted(response) {
+  const callback = (window.consentWidgetConfig || {}).onConsentSubmitted;
+  if (typeof callback !== "function") return;
+  try {
+    callback(response);
+  } catch (e) {
+    console.error("[SDP] onConsentSubmitted callback failed:", e);
+  }
+}
+
+function otpElement(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text) el.textContent = text;
+  return el;
+}
+
+function otpHint(text) {
+  const hint = otpElement("span", "otp-hint");
+  hint.innerHTML = OTP_INFO_ICON;
+  hint.appendChild(otpElement("span", "", text));
+  return hint;
+}
+
+function otpPrimaryButton(id, label, onClick) {
+  const btn = otpElement("button", "otp-primary", label);
+  btn.type = "button";
+  btn.id = id;
+  if (currentBranding.primaryButtonbgColor) btn.style.backgroundColor = currentBranding.primaryButtonbgColor;
+  if (currentBranding.primaryFontColor) btn.style.color = currentBranding.primaryFontColor;
+  if (currentBranding.primaryButtonborderColor) btn.style.borderColor = currentBranding.primaryButtonborderColor;
+  btn.addEventListener("click", onClick);
+  return btn;
+}
+
+// The OTP section sits between the statements and the footer, so it stays visible while the statements scroll.
+// It stays visible when showButtons is false; only Submit / Cancel are hidden then.
+function ensureOtpSection() {
+  let section = document.getElementById("otp-section");
+  if (!otp.enabled) {
+    if (section) section.remove();
+    stopOtpTicker();
+    return;
+  }
+  if (section) {
+    // Language changed: re-render the texts, keep the digits typed so far
+    const typed = readOtpInput();
+    renderOtpSection();
+    otpDigitInputs().forEach((input, i) => { input.value = typed.charAt(i); });
+    updateOtpControls();
+    return;
+  }
+
+  section = otpElement("div", "otp-section");
+  section.id = "otp-section";
+  const statements = document.querySelector(".preview-statements");
+  if (!statements || !statements.parentNode) return;
+  statements.parentNode.insertBefore(section, statements.nextSibling);
+  renderOtpSection();
+}
+
+function renderOtpSection() {
+  const section = document.getElementById("otp-section");
+  if (!section) return;
+  section.replaceChildren();
+
+  if (otp.stage === "verified") {
+    // OTP verified, consent not saved yet (the save is running, or did not get through and is sent again with the
+    // footer's Verify & Submit)
+    section.appendChild(otpElement("div", "otp-title", otpLabels.verifiedTitle));
+    const success = otpElement("div", "otp-success");
+    success.innerHTML = OTP_SUCCESS_ICON;
+    success.appendChild(otpElement("span", "", otpLabels.verified));
+    section.appendChild(success);
+    const message = otpElement("div", "otp-message");
+    message.id = "otpMessage";
+    message.setAttribute("role", "status");
+    section.appendChild(message);
+  } else {
+    section.appendChild(otpElement("div", "otp-title", otpLabels.title));
+    const box = otpElement("div", "otp-box");
+
+    if (otp.stage === "sent") {
+      const label = otpElement("label", "otp-label", otpLabels.enterOtp + " ");
+      label.appendChild(otpElement("span", "mandatory", "*"));
+      box.appendChild(label);
+
+      const row = otpElement("div", "otp-row");
+      row.appendChild(buildOtpInputs());
+      // Verify & Submit is the footer's primary button (with showButtons: false the parent page's button, which
+      // calls consentWidget.submit())
+      const resend = otpElement("button", "otp-link", otpLabels.resend);
+      resend.type = "button";
+      resend.id = "otpResendBtn";
+      if (currentBranding.primaryButtonbgColor) resend.style.color = currentBranding.primaryButtonbgColor;
+      resend.addEventListener("click", onGenerateOtp);
+      row.appendChild(resend);
+      box.appendChild(row);
+
+      const sentHint = otpHint(otpLabels.sentTo + " ****" + otp.mobile.slice(-2));
+      sentHint.classList.add("otp-sent-hint");
+      box.appendChild(sentHint);
+    } else {
+      const row = otpElement("div", "otp-row");
+      row.appendChild(otpPrimaryButton("otpGenerateBtn", otpLabels.generate, onGenerateOtp));
+      row.appendChild(otpHint(otpLabels.info));
+      box.appendChild(row);
+    }
+
+    const message = otpElement("div", "otp-message");
+    message.id = "otpMessage";
+    message.setAttribute("role", "status");
+    box.appendChild(message);
+    section.appendChild(box);
+  }
+  updateOtpControls();
+}
+
+function buildOtpInputs() {
+  const wrap = otpElement("div", "otp-inputs");
+  for (let i = 0; i < OTP_LENGTH; i++) {
+    const input = otpElement("input", "otp-digit");
+    input.type = "text";
+    input.setAttribute("inputmode", "numeric");
+    input.setAttribute("pattern", "[0-9]*");
+    input.setAttribute("autocomplete", i === 0 ? "one-time-code" : "off");
+    input.setAttribute("aria-label", "OTP digit " + (i + 1));
+
+    input.addEventListener("input", () => {
+      const digits = input.value.replace(/[^0-9]/g, "");
+      if (digits.length > 1) {
+        // SMS autofill puts the whole code in one box
+        fillOtpDigits(i, digits);
+      } else {
+        input.value = digits;
+        if (digits && i < OTP_LENGTH - 1) wrap.children[i + 1].focus();
+      }
+      updateOtpControls();
+    });
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Backspace" && !input.value && i > 0) wrap.children[i - 1].focus();
+      if (e.key === "Enter" && showButtons && readOtpInput().length === OTP_LENGTH) onVerifyAndSubmitClick();
+    });
+    input.addEventListener("paste", (e) => {
+      e.preventDefault();
+      const text = (e.clipboardData || window.clipboardData).getData("text") || "";
+      fillOtpDigits(i, text.replace(/[^0-9]/g, ""));
+      updateOtpControls();
+    });
+    wrap.appendChild(input);
+  }
+  return wrap;
+}
+
+function otpDigitInputs() {
+  return Array.from(document.querySelectorAll("#otp-section .otp-digit"));
+}
+
+function fillOtpDigits(start, digits) {
+  const inputs = otpDigitInputs();
+  if (!digits) return;
+  let last = start;
+  for (let j = 0; j < digits.length && start + j < inputs.length; j++) {
+    inputs[start + j].value = digits.charAt(j);
+    last = start + j;
+  }
+  inputs[Math.min(last + 1, inputs.length - 1)].focus();
+}
+
+function readOtpInput() {
+  return otpDigitInputs().map(input => input.value).join("");
+}
+
+function clearOtpInputs() {
+  const inputs = otpDigitInputs();
+  inputs.forEach(input => { input.value = ""; });
+  if (inputs[0]) inputs[0].focus();
+}
+
+function formatOtpWait(seconds) {
+  if (seconds < 60) return seconds + "s";
+  const rest = seconds % 60;
+  return Math.floor(seconds / 60) + ":" + (rest < 10 ? "0" : "") + rest;
+}
+
+function setOtpMessage(message, type) {
+  otp.message = message || "";
+  otp.messageType = type || "";
+  updateOtpControls();
+}
+
+function blockOtpFor(seconds, clearMessageOnUnblock) {
+  otp.blockedUntil = seconds > 0 ? Date.now() + seconds * 1000 : 0;
+  otp.clearMessageOnUnblock = !!clearMessageOnUnblock;
+}
+
+// Updates enabled states, countdown labels and the message without rebuilding the section (keeps typed digits).
+function updateOtpControls() {
+  const waitSeconds = Math.max(0, Math.ceil((otp.blockedUntil - Date.now()) / 1000));
+  if (!waitSeconds && otp.clearMessageOnUnblock) {
+    otp.clearMessageOnUnblock = false;
+    otp.message = "";
+    otp.messageType = "";
+  }
+  const countdown = waitSeconds > 0 ? " (" + formatOtpWait(waitSeconds) + ")" : "";
+
+  const generateBtn = document.getElementById("otpGenerateBtn");
+  if (generateBtn) {
+    generateBtn.disabled = otp.busy || waitSeconds > 0;
+    generateBtn.classList.toggle("loading", otp.busy);
+    generateBtn.textContent = otpLabels.generate + countdown;
+  }
+
+  const resendBtn = document.getElementById("otpResendBtn");
+  if (resendBtn) {
+    resendBtn.disabled = otp.busy || waitSeconds > 0;
+    resendBtn.textContent = otpLabels.resend + countdown;
+  }
+
+  otpDigitInputs().forEach(input => { input.disabled = otp.busy || submitting; });
+
+  const messageEl = document.getElementById("otpMessage");
+  if (messageEl) {
+    messageEl.textContent = otp.message;
+    messageEl.className = "otp-message" + (otp.messageType ? " " + otp.messageType : "");
+  }
+
+  if (waitSeconds > 0) startOtpTicker();
+  else stopOtpTicker();
+
+  // Also refreshes Verify and Submit (digits typed, busy) and tells the parent page through onSubmitReady
+  updateSubmitReady();
+}
+
+// Verify and Submit is enabled once the 6 digits are entered, or right away to retry a failed save
+// OTP form: the footer's primary button is Verify & Submit. It is enabled once the 6 digits are entered (or, after a
+// network error, to send the save again) and shows the loading state while the OTP is verified and the consent saved.
+// Forms without OTP keep their Submit as before.
+function refreshVerifySubmitButton() {
+  if (!otp.enabled) return;
+  const submitBtn = document.getElementById("submitBtn");
+  if (!submitBtn) return;
+  const working = otp.busy || submitting;
+  submitBtn.classList.toggle("loading", working);
+  submitBtn.disabled = working || !(isSelectionSigned() && isOtpSubmitReady());
+}
+
+function startOtpTicker() {
+  if (!otpTicker) otpTicker = setInterval(updateOtpControls, 1000);
+}
+
+function stopOtpTicker() {
+  if (otpTicker) {
+    clearInterval(otpTicker);
+    otpTicker = null;
+  }
+}
+
+// Back to Generate OTP. The resend cooldown / lockout is kept, sdp-otp-service enforces it anyway.
+function resetOtp() {
+  otp.stage = "idle";
+  otp.mobile = "";
+  otp.email = "";
+  otp.busy = false;
+  otp.message = "";
+  otp.messageType = "";
+  renderOtpSection();
+  updateSubmitReady();
+}
+
+// Ends the current OTP after a failed verify: Generate OTP again, after the lockout when there is one.
+function endOtpAttempt(retryAfterSeconds) {
+  otp.stage = "idle";
+  blockOtpFor(retryAfterSeconds, true);
+  renderOtpSection();
+}
+
+// Generate OTP and Resend OTP
+async function onGenerateOtp() {
+  if (otp.busy) return;
+  setOtpMessage("", "");
+
+  const contact = readOtpContact();
+  if (!contact.mobile) {
+    setOtpMessage(OTP_TEXT.invalidMobile, "error");
+    return;
+  }
+
+  otp.busy = true;
+  updateOtpControls();
+  try {
+    // language picks the OTP message template; the backend falls back to English when it has none for it
+    const language = typeof currentLang === "string" && currentLang ? currentLang : "en";
+    const { ok, payload } = await postOtp("sendOtp", { mobile: contact.mobile, email: contact.email, language });
+    if (!ok && isOtpSessionExpired(payload)) {
+      await restartOtpSession(OTP_TEXT.sessionExpired);
+    } else if (!ok) {
+      setOtpMessage(otpErrorMessage(payload), "error");
+    } else if (payload.responseCode === 200) {
+      // The form session restarted with the OTP: use the new form JWT from now on (the previous one can no longer
+      // be used). An older backend sends none; the current form JWT is kept then.
+      if (typeof payload.jwt === "string" && payload.jwt) consentJwt = payload.jwt;
+      otp.mobile = contact.mobile;
+      otp.email = contact.email;
+      otp.stage = "sent";
+      otp.message = "";
+      otp.messageType = "";
+      blockOtpFor(otp.resendSeconds, false);
+      otp.busy = false;
+      renderOtpSection();
+      clearOtpInputs();
+    } else if (payload.responseCode === 205) {
+      // Resend cooldown, too many OTP requests, or locked out after wrong OTPs
+      blockOtpFor(Number(payload.retryAfterSeconds) || 0, true);
+      setOtpMessage(payload.responseMessage || OTP_TEXT.sendFailed, "error");
+    } else {
+      setOtpMessage(payload.responseMessage || OTP_TEXT.sendFailed, "error");
+    }
+  } catch (e) {
+    console.error("[SDP-OTP] sendOtp failed:", e);
+    setOtpMessage(OTP_TEXT.generic, "error");
+  } finally {
+    otp.busy = false;
+    updateOtpControls();
+  }
+}
+
+function onVerifyAndSubmitClick() {
+  verifyAndSubmit();
+}
+
+function otpFailure(message) {
+  setOtpMessage(message, "error");
+  return { success: false, message };
+}
+
+// Verify and Submit (the widget's button, or consentWidget.submit() for an OTP form). One tap:
+//   1. checks the mandatory fields and the selection signing; when one fails, the OTP is not used
+//   2. verifies the OTP, unless it is already verified in this form session (the save request did not get
+//      through and is sent again)
+//   3. saves the consent straight away; a failed save ends the form session and a new OTP is needed
+// Always resolves to an object with success; never throws.
+async function verifyAndSubmit() {
+  if (otp.busy || submitting) return { success: false, message: OTP_TEXT.submitInProgress };
+  if (otp.stage === "idle") return otpFailure(OTP_TEXT.generateFirst);
+
+  // The OTP is checked only against the contact it was sent to; the backend records that contact on verify
+  const contact = readOtpContact();
+  if (contact.mobile !== otp.mobile || contact.email !== otp.email) {
+    resetOtp();
+    return otpFailure(OTP_TEXT.contactChanged);
+  }
+  if (otp.stage === "sent" && readOtpInput().length !== OTP_LENGTH) return otpFailure(OTP_TEXT.enterOtp);
+
+  setOtpMessage("", "");
+  otp.busy = true; // also blocks a second tap while the fields are checked
+  updateOtpControls();
+  let prepared;
+  try {
+    prepared = await prepareConsentSubmit();
+  } catch (e) {
+    console.error("[SDP-OTP] preparing the submit failed:", e);
+    prepared = { ok: false, message: OTP_TEXT.generic };
+  } finally {
+    otp.busy = false;
+    updateOtpControls();
+  }
+  if (!prepared || !prepared.ok) return otpFailure((prepared && prepared.message) || OTP_TEXT.generic);
+
+  if (otp.stage !== "verified") {
+    const verified = await verifyOtpCode();
+    if (!verified.ok) return { success: false, message: verified.message };
+  }
+
+  const result = await sendConsent();
+  if (!result.success && otp.enabled && otp.stage === "verified") {
+    // The save request did not get through (network error) and the form session is kept: the next tap sends it
+    // again with the verified OTP. If it did reach the server, that tap gets "session expired" and a new OTP is needed.
+    setOtpMessage(OTP_TEXT.saveFailedRetry, "error");
+  }
+  updateOtpControls();
+  return result;
+}
+
+// Verifies the entered OTP; resolves to { ok, message }
+async function verifyOtpCode() {
+  otp.busy = true;
+  updateOtpControls();
+  try {
+    const { ok, payload } = await postOtp("verifyOtp", { mobile: otp.mobile, email: otp.email, otp: readOtpInput() });
+    return await handleVerifyOtpResult(ok, payload);
+  } catch (e) {
+    console.error("[SDP-OTP] verifyOtp failed:", e);
+    setOtpMessage(OTP_TEXT.generic, "error");
+    return { ok: false, message: OTP_TEXT.generic };
+  } finally {
+    otp.busy = false;
+    updateOtpControls();
+  }
+}
+
+// Handles the verify response as per the OTP error table; resolves to { ok, message }
+async function handleVerifyOtpResult(ok, payload) {
+  if (!ok) {
+    if (isOtpSessionExpired(payload)) {
+      await restartOtpSession(OTP_TEXT.sessionExpired);
+      return { ok: false, message: OTP_TEXT.sessionExpired };
+    }
+    const errorMessage = otpErrorMessage(payload);
+    setOtpMessage(errorMessage, "error");
+    return { ok: false, message: errorMessage };
+  }
+  // The OTP service's message as received; 203 (OTP expired, already used or never sent) has its own fallback.
+  // An expired OTP is not an expired form session: the form session restarts with every Generate / Resend OTP.
+  const message = payload.responseMessage
+    || (payload.responseCode === 203 ? OTP_TEXT.otpExpired : OTP_TEXT.verifyFailed);
+  const retryAfterSeconds = Number(payload.retryAfterSeconds) || 0;
+
+  switch (payload.responseCode) {
+    case 200:
+      otp.stage = "verified";
+      otp.message = "";
+      otp.messageType = "";
+      // Verified: the resend wait of this OTP no longer applies, so no countdown is left on Generate OTP once the
+      // form is back to it (after the save). A Generate OTP inside sdp-otp-service's own wait gets its wait message.
+      otp.blockedUntil = 0;
+      otp.clearMessageOnUnblock = false;
+      stopOtpTicker();
+      renderOtpSection();
+      return { ok: true, message: "" };
+    case 202: // wrong OTP; with no attempts left the OTP is used up (lockout when retryAfterSeconds)
+      if (payload.attemptsLeft === 0) endOtpAttempt(retryAfterSeconds);
+      else clearOtpInputs();
+      break;
+    case 203: // expired, already used or never sent
+    case 204: // locked out or maximum attempts reached
+      endOtpAttempt(retryAfterSeconds);
+      break;
+  }
+  setOtpMessage(message, "error");
+  return { ok: false, message };
+}
+
+
+
 function decodeJwt(token) {
   const base64Url = token.split('.')[1];
   const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
@@ -1794,6 +2514,7 @@ async function resetWidget() {
     // Clear old signature
     globalSSS = null;
     isSSSValid = false;
+    resetOtp();
 
     const submitBtn = document.getElementById("submitBtn");
     if (submitBtn) {

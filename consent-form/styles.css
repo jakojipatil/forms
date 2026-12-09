@@ -613,3 +613,147 @@ button:disabled {
   color: #333;
 }
 
+/* OTP verification */
+.otp-section {
+  flex-shrink: 0;
+  margin: 12px 0 16px;
+  font-family: 'Noto Sans', sans-serif;
+}
+
+.otp-title,
+.otp-label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: bold;
+  color: #606190;
+}
+
+.otp-label .mandatory {
+  color: #ff0000;
+}
+
+.otp-box {
+  padding: 12px 16px;
+  border: 1px dashed #E2E2FB;
+}
+
+.otp-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.otp-inputs {
+  display: flex;
+  gap: 6px;
+}
+
+.otp-digit {
+  width: 32px;
+  height: 36px;
+  box-sizing: border-box;
+  padding: 0;
+  text-align: center;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 500;
+  color: #43436C;
+  background: #fff;
+  border: 1px solid #E2E2FB;
+  border-radius: 2px;
+}
+
+.otp-digit:focus {
+  outline: none;
+  border-color: #606190;
+}
+
+.otp-digit:disabled {
+  background: #f5f5f5;
+}
+
+.otp-primary {
+  padding: 6px 16px;
+  font-size: 12px;
+  font-weight: bold;
+  white-space: nowrap;
+  color: #fff;
+  background-color: #606190;
+  border: 2px solid #606190;
+}
+
+.otp-link {
+  padding: 6px 4px;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  color: #606190;
+  background: none;
+  border: none;
+}
+
+.otp-hint {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: #606190;
+}
+
+.otp-hint svg {
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+
+.otp-sent-hint {
+  margin-top: 10px;
+}
+
+.otp-message {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #43436C;
+}
+
+.otp-message:empty {
+  display: none;
+}
+
+.otp-message.error {
+  color: red;
+}
+
+.otp-success {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #606190;
+  background: #EBF9F1;
+  border: 1px solid #36CB79;
+  border-radius: 2px;
+}
+
+.otp-success svg {
+  flex-shrink: 0;
+  color: #36CB79;
+}
+
+@media (max-width: 600px) {
+  .otp-box {
+    padding: 12px;
+  }
+
+  /* Buttons take the full width below the OTP boxes */
+  .otp-row > .otp-primary {
+    flex: 1 1 100%;
+  }
+}
+
+
